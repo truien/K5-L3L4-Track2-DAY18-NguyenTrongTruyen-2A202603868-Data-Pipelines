@@ -50,19 +50,55 @@ def run_delete_visibility_drill(
     """
     # TODO 1: Implement Milestone 1 using SourceDatabase:
     # 1. Load seed shipments from seed_path (default: RAW_DATA_DIR / "logix_shipments_seed.json")
+    if seed_path is None:
+        seed_path = RAW_DATA_DIR / "logix_shipments_seed.json"
+    shipments = json.loads(seed_path.read_text(encoding="utf-8"))
     # 2. Create replication slot "logix_m1_slot" at start_lsn=0
+    db = SourceDatabase()
+    db.create_replication_slot("logix_m1_slot",start_lsn=0)
     # 3. Insert all seed shipments
+    for shipment in shipments:
+        db.insert_shipment(shipment)
     # 4. Update hop_shipment_id: IN_TRANSIT -> DELIVERY_FAILED -> COD_COLLECTED
+    latest_ts = max(shipment["updated_at_ms"] for shipment in shipments)
+    db.update_shipment_status(shipment_id=hop_shipment_id, new_status="IN_TRANSIT",updated_at_ms=latest_ts + 1,)
+    db.update_shipment_status(shipment_id=hop_shipment_id, new_status="DELIVERY_FAILED",updated_at_ms=latest_ts + 2,)
+    db.update_shipment_status(shipment_id=hop_shipment_id, new_status="COD_COLLECTED",updated_at_ms=latest_ts + 3,)
     # 5. Hard-delete delete_shipment_id
-    # 6. Compare extract_nightly_batch() vs. read_cdc_events("logix_m1_slot", include_tombstones=True)
-    _ = (seed_path, delete_shipment_id, hop_shipment_id)
+    db.hard_delete_shipment(shipment_id=delete_shipment_id,deleted_at_ms=latest_ts + 4,)
+    # 6. Compare extract_nightly_batch() vs. read_cdc_events("logix_m1_slot", include_tombstones=True)    _ = (seed_path, delete_shipment_id, hop_shipment_id)
+    batch = db.extract_nightly_batch()
+    events = db.read_cdc_events("logix_m1_slot",include_tombstones=True,)
+    delete_events = []
+    tombstone_events = []
+    cdc_hop_statuses = []
+    for event in events:
+        if event["key"] == delete_shipment_id:
+            if event["value"] is not None:
+                if event["value"]["op"] == "d":
+                    delete_events.append(event)
+    for event in events:
+        if event["key"] == delete_shipment_id:
+            if event["value"] is None:
+                tombstone_events.append(event)
+    for event in events:
+        if event["key"] == hop_shipment_id:
+            if event["value"] is not None:
+                    cdc_hop_statuses.append(event["value"]["after"]["status"])
+    batch_ids = [row["shipment_id"] for row in batch]
+    batch_saw_intermediate_failed = False
+
+    for row in batch:
+        if row["shipment_id"] == hop_shipment_id:
+            if row["status"] == "DELIVERY_FAILED":
+                batch_saw_intermediate_failed = True
     return {
-        "batch_shipment_ids": [],
-        "batch_saw_delete": True,
-        "batch_saw_intermediate_failed": True,
-        "cdc_delete_events": [],
-        "tombstone_events": [],
-        "cdc_hop_statuses": [],
+        "batch_shipment_ids": batch_ids,
+        "batch_saw_delete": delete_shipment_id in batch_ids,
+        "batch_saw_intermediate_failed": batch_saw_intermediate_failed,
+        "cdc_delete_events": delete_events,
+        "tombstone_events": tombstone_events,
+        "cdc_hop_statuses": cdc_hop_statuses,
     }
 
 
@@ -83,9 +119,20 @@ def write_order_and_outbox_atomic(
     inserting the outbox record so the transaction rolls back BOTH writes.
     Return True on commit.
     """
+    with db.transaction():
+        db.insert_shipment(order)
+        if fail_after_order:
+            raise RuntimeError("Simulated failure after order insert")
+        outbox_record = {
+        "id": event_id,
+        "aggregatetype": "Shipment",
+        "aggregateid": order["shipment_id"],
+        "type": event_type,
+        "payload": json.dumps(order),
+        }
+        db.insert_outbox_event(outbox_record)
     # TODO 2: Replace placeholder with atomic transaction implementation.
-    _ = (db, order, event_id, event_type, fail_after_order)
-    return False
+    return True
 
 
 def route_outbox_event(
@@ -102,8 +149,15 @@ def route_outbox_event(
         - Headers: {"event_id": outbox_record["id"], "event_type": outbox_record["type"]}
     """
     # TODO 3: Replace placeholder with broker.produce(...) call using Outbox Event Router rules.
-    _ = (outbox_record, topic_prefix)
-    return broker.produce("placeholder.topic", key="placeholder", value=None)
+    topic = f"{topic_prefix}.outbox.event.{outbox_record['aggregatetype']}"
+    key = outbox_record["aggregateid"]
+    value = json.loads(outbox_record["payload"])
+    headers = {
+    "event_id": outbox_record["id"],
+    "event_type": outbox_record["type"],
+}
+
+    return broker.produce(topic, key=key, value=value,headers=headers)
 
 
 # =============================================================================
@@ -134,8 +188,53 @@ def consume_batch_with_sink(
         6. Return number of processed messages.
     """
     # TODO 4: Replace placeholder with at-least-once consumer loop.
-    _ = (broker, topic, group_id, sink, crash_after_n)
-    return 0
+    # _ = (broker, topic, group_id, sink, crash_after_n)
+    processed_count = 0
+    next_offsets = {}
+
+    for msg in broker.poll_ordered_by_lsn(topic, group_id):
+        event = msg.value
+
+        if event is not None:
+            op = event["op"]
+            lsn = int(event["lsn"])
+
+            if op in ("c", "u", "r"):
+                after = event["after"]
+                if sink.mode == "merge":
+                    sink.upsert_shipment(
+                        shipment_id=after["shipment_id"],
+                        depot_id=after["depot_id"],
+                        cod_amount_vnd=after["cod_amount_vnd"],
+                        status=after["status"],
+                        lsn=lsn,
+                    )
+                else:
+                    sink.append_shipment(
+                        shipment_id=after["shipment_id"],
+                        depot_id=after["depot_id"],
+                        cod_amount_vnd=after["cod_amount_vnd"],
+                        status=after["status"],
+                        lsn=lsn,
+                    )
+            if op == "d" and sink.mode == "merge":
+                sink.delete_shipment(
+                    shipment_id=event["before"]["shipment_id"],
+                    lsn=lsn,
+                )
+        processed_count += 1
+        next_offsets[msg.partition] = max(
+            next_offsets.get(msg.partition, 0),
+            msg.offset + 1,
+        )
+        if crash_after_n is not None and processed_count == crash_after_n:
+            raise SimulatedCrashError(
+                f"Consumer crashed after {processed_count} messages"
+            )
+    for partition, next_offset in next_offsets.items():
+        broker.commit_offset(topic, group_id, partition, next_offset)
+
+    return processed_count
 
 
 def run_crash_and_replay_proof(
@@ -167,23 +266,103 @@ def run_crash_and_replay_proof(
         - replay_extra_rows: int (append_count - append_baseline_count)
     """
     # TODO 5: Implement Golden Run vs. Merge Crash-Replay vs. Append Crash-Replay.
-    _ = (events_path, crash_after_n)
+    # _ = (events_path, crash_after_n)
+    if events_path is None:
+        events_path = RAW_DATA_DIR / "logix_cod_events.jsonl"
+    broker = LocalKafkaBroker()
+    topic = "logix.public.cod_shipments"
+    broker.create_topic(topic)
+    for line in events_path.read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            event = json.loads(line)
+            broker.produce(
+                topic,
+                key=event["key"],
+                value=event["value"],
+            )
+    golden_sink = CodSinkTable(mode="merge")
+    consume_batch_with_sink(
+        broker,
+        topic,
+        group_id="golden",
+        sink=golden_sink,
+    )
+    merge_sink = CodSinkTable(mode="merge")
+
+    try:
+        consume_batch_with_sink(
+            broker,
+            topic,
+            group_id="merge-replay",
+            sink=merge_sink,
+            crash_after_n=crash_after_n,
+        )
+    except SimulatedCrashError:
+        print("Đã crash, bắt đầu replay")
+    consume_batch_with_sink(
+        broker,
+        topic,
+        group_id="merge-replay",
+        sink=merge_sink,
+    )
+    append_baseline_sink = CodSinkTable(mode="append")
+
+    consume_batch_with_sink(
+        broker,
+        topic,
+        group_id="append-baseline",
+        sink=append_baseline_sink,
+    )
+    append_sink = CodSinkTable(mode="append")
+
+    try:
+        consume_batch_with_sink(
+            broker,
+            topic,
+            group_id="append-replay",
+            sink=append_sink,
+            crash_after_n=crash_after_n,
+        )
+    except SimulatedCrashError:
+        print("Append đã crash, bắt đầu replay")
+
+    consume_batch_with_sink(
+        broker,
+        topic,
+        group_id="append-replay",
+        sink=append_sink,
+    )
+
+    print("Append baseline count:", append_baseline_sink.row_count())
+    print("Append baseline total:", append_baseline_sink.total_cod_vnd())
+    print("Append replay count:", append_sink.row_count())
+    print("Replay extra rows:",append_sink.row_count() - append_baseline_sink.row_count(),
+    )
     return {
-        "golden_count": 0,
-        "golden_total_cod_vnd": 0,
-        "golden_sha256": "",
-        "merge_count": 0,
-        "merge_total_cod_vnd": 0,
-        "merge_sha256": "",
-        "merge_matches_golden": False,
-        "append_count": 0,
-        "append_total_cod_vnd": 0,
-        "append_sha256": "",
-        "append_corrupted": False,
-        "append_baseline_count": 0,
-        "append_baseline_total_cod_vnd": 0,
-        "append_baseline_sha256": "",
-        "replay_extra_rows": 0,
+        "merge_count": merge_sink.row_count(),
+        "merge_total_cod_vnd": merge_sink.total_cod_vnd(),
+        "merge_sha256": merge_sink.sha256_checksum(),
+
+        "append_count": append_sink.row_count(),
+        "append_total_cod_vnd": append_sink.total_cod_vnd(),
+        "append_sha256": append_sink.sha256_checksum(),
+
+        "append_baseline_count": append_baseline_sink.row_count(),
+        "append_baseline_total_cod_vnd": append_baseline_sink.total_cod_vnd(),
+        "append_baseline_sha256": append_baseline_sink.sha256_checksum(),
+        "golden_count": golden_sink.row_count(),
+        "golden_total_cod_vnd": golden_sink.total_cod_vnd(),
+        "golden_sha256": golden_sink.sha256_checksum(),
+
+        "merge_matches_golden": (
+            merge_sink.sha256_checksum() == golden_sink.sha256_checksum()
+        ),
+        "append_corrupted": (
+            append_sink.sha256_checksum() != golden_sink.sha256_checksum()
+        ),
+        "replay_extra_rows": (
+            append_sink.row_count() - append_baseline_sink.row_count()
+        ),
     }
 
 
@@ -204,13 +383,31 @@ def run_slot_hygiene_drill(
         5. Recovery B (Long-term stop): `drop_replication_slot` -> `reclaim_wal` -> measure `retained_wal_after_drop_bytes`.
     """
     # TODO 6: Replace placeholder with Slot Hygiene drill implementation.
-    _ = (wal_alert_threshold_bytes, noise_writes)
+    # _ = (wal_alert_threshold_bytes, noise_writes)
+    db = SourceDatabase()
+    slot_name = "logix_cod_slot"
+
+    db.create_replication_slot(slot_name, start_lsn=0)
+    db.pause_connector(slot_name)
+    db.write_noise_events(noise_writes)
+    lag_while_paused_bytes = db.get_slot_lag_bytes(slot_name)
+    db.resume_connector(slot_name)
+    db.emit_heartbeat(slot_name)
+
+    lag_after_heartbeat_bytes = db.get_slot_lag_bytes(slot_name)
+    db.drop_replication_slot(slot_name)
+    db.reclaim_wal()
+
+    retained_wal_after_drop_bytes = db.total_retained_wal_bytes()
+    alert_triggered = (lag_while_paused_bytes > wal_alert_threshold_bytes)
+    print("WAL lag khi dừng:", lag_while_paused_bytes)
+    print("Vượt ngưỡng cảnh báo:", alert_triggered)
     return {
-        "lag_while_paused_bytes": 0,
-        "alert_triggered": False,
-        "lag_after_heartbeat_bytes": -1,
-        "retained_wal_after_drop_bytes": -1,
-    }
+    "lag_while_paused_bytes": lag_while_paused_bytes,
+    "alert_triggered": alert_triggered,
+    "lag_after_heartbeat_bytes": lag_after_heartbeat_bytes,
+    "retained_wal_after_drop_bytes": retained_wal_after_drop_bytes,
+}
 
 
 # =============================================================================
@@ -237,14 +434,58 @@ def check_schema_evolution_backward(
         - reasons: List[str]
     """
     # TODO 7: Implement BACKWARD compatibility check.
-    _ = (registry, subject, candidate_schema)
-    return {
-        "compatible": False,
-        "registered_version": None,
-        "breaking_fields": [],
-        "reasons": ["Not implemented yet"],
-    }
+    # _ = (registry, subject, candidate_schema)
+    latest = registry.get_latest_schema(subject)
+    breaking_fields = []
+    reasons = []
 
+    # Có schema cũ thì mới cần so sánh.
+    if latest is not None:
+        old_fields = {
+            field["name"]: field
+            for field in latest["fields"]
+        }
+
+        for field in candidate_schema["fields"]:
+            name = field["name"]
+
+            if name in old_fields:
+                # Trường đã tồn tại: kiểm tra thay đổi kiểu.
+                old_type = old_fields[name]["type"]
+                new_type = field["type"]
+
+                if new_type != old_type:
+                    breaking_fields.append(name)
+                    reasons.append(
+                        f"{name}: type changed from {old_type} to {new_type}"
+                    )
+
+            else:
+                # Trường mới: bắt buộc mà không có default thì từ chối.
+                required = field.get("required", True)
+                has_default = "default" in field
+
+                if required and not has_default:
+                    breaking_fields.append(name)
+                    reasons.append(
+                        f"{name}: new required field has no default"
+                    )
+
+    compatible = len(breaking_fields) == 0
+
+    # Chỉ lưu schema khi không có lỗi tương thích.
+    registered_version = None
+    if compatible:
+        registered_version = registry.register_raw(
+            subject, candidate_schema
+        )
+
+    return {
+        "compatible": compatible,
+        "registered_version": registered_version,
+        "breaking_fields": breaking_fields,
+        "reasons": reasons,
+    }
 
 def main() -> None:
     """Smoke runner so the starter executes cleanly out of the box (Gate G7)."""
